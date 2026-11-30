@@ -1,9 +1,16 @@
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import {
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+  act,
+} from '@testing-library/react';
 import { createMemoryHistory } from 'history';
 import { Router } from 'react-router-dom';
 import { Provider } from 'react-redux';
 import HeaderSearchPopUp from './HeaderSearchPopUp';
+import { resetHeaderSeedQuestionsStore } from './utils';
 import '@testing-library/jest-dom';
 import searchLineIcon from '@eeacms/volto-eea-design-system/../theme/themes/eea/assets/images/Header/search-line.svg';
 import aiSearchIcon from '@eeacms/volto-eea-design-system/../theme/themes/eea/assets/images/Header/ai-search.svg';
@@ -186,7 +193,7 @@ describe('HeaderSearchPopUp', () => {
     );
     fireEvent.click(screen.getByText('suggestion 1'));
     expect(history.location.pathname).toBe('/');
-    expect(history.location.search).toBe('?q=suggestion 1');
+    expect(history.location.search).toBe('?q=suggestion%201');
   });
 
   it('should handle keydown events on search action button', () => {
@@ -439,19 +446,57 @@ describe('HeaderSearchPopUp', () => {
       };
     };
 
+    const cacheKey = 'eea_header_search_seed_questions_/search';
+
+    const seedCache = (questions, ageMinutes = 0) => {
+      window.localStorage.setItem(
+        cacheKey,
+        JSON.stringify({
+          timestamp: Date.now() - ageMinutes * 60 * 1000,
+          questions,
+        }),
+      );
+    };
+
+    const cachedQuestions = () => {
+      const raw = window.localStorage.getItem(cacheKey);
+      return raw ? JSON.parse(raw).questions : null;
+    };
+
+    const renderPopup = (entry = {}) =>
+      render(
+        <Provider store={mockStore}>
+          <Router history={history}>
+            <HeaderSearchPopUp
+              headerSearchBox={[
+                {
+                  ...sampleHeaderSearchBox[0],
+                  enableGeneratedSeedQuestions: true,
+                  ...entry,
+                },
+              ]}
+              onClose={mockOnClose}
+              triggerRefs={[]}
+            />
+          </Router>
+        </Provider>,
+      );
+
     beforeEach(() => {
       originalLocalStorage = window.localStorage;
       vi.stubGlobal('localStorage', createMemoryStorage());
       originalFetch = global.fetch;
+      resetHeaderSeedQuestionsStore();
     });
 
     afterEach(() => {
       global.fetch = originalFetch;
       vi.stubGlobal('localStorage', originalLocalStorage);
+      resetHeaderSeedQuestionsStore();
     });
 
     it('does not call fetch when enableGeneratedSeedQuestions is false or omitted', () => {
-      global.fetch = jest.fn();
+      global.fetch = vi.fn();
 
       render(
         <Provider store={mockStore}>
@@ -469,41 +514,21 @@ describe('HeaderSearchPopUp', () => {
       expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
     });
 
-    it('uses cached seed questions from localStorage without calling fetch', () => {
-      global.fetch = jest.fn();
-      const cacheKey = 'eea_header_search_seed_questions_/search';
-      window.localStorage.setItem(
-        cacheKey,
-        JSON.stringify({
-          timestamp: Date.now(),
-          questions: ['Cached Question 1', 'Cached Question 2'],
-        }),
-      );
+    it('uses fresh cached seed questions without calling fetch', () => {
+      global.fetch = vi.fn();
+      seedCache(['Cached Question 1', 'Cached Question 2']);
 
-      render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
-      );
+      renderPopup();
 
       expect(global.fetch).not.toHaveBeenCalled();
       expect(screen.getByText('Cached Question 1')).toBeInTheDocument();
       expect(screen.getByText('Cached Question 2')).toBeInTheDocument();
+      // Static suggestions must never be visible alongside a warm cache
+      expect(screen.queryByText('suggestion 1')).not.toBeInTheDocument();
     });
 
-    it('fetches seed questions from /_rq/questions when cache is missing or expired and saves to localStorage', async () => {
-      global.fetch = jest.fn().mockResolvedValue({
+    it('shows static suggestions while generating and caches the result without swapping', async () => {
+      global.fetch = vi.fn().mockResolvedValue({
         ok: true,
         json: () =>
           Promise.resolve({
@@ -511,24 +536,13 @@ describe('HeaderSearchPopUp', () => {
           }),
       });
 
-      render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                  topics: ['Climate change', 'Air pollution'],
-                  maxToShow: 4,
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
-      );
+      renderPopup({
+        topics: ['Climate change', 'Air pollution'],
+        maxToShow: 4,
+      });
+
+      expect(screen.getByText('suggestion 1')).toBeInTheDocument();
+      expect(document.querySelector('.suggestion-skeleton')).toBeNull();
 
       expect(global.fetch).toHaveBeenCalledWith(
         '/_rq/questions',
@@ -542,67 +556,150 @@ describe('HeaderSearchPopUp', () => {
         }),
       );
 
-      const generatedLink = await screen.findByText('Generated Question A');
-      expect(generatedLink).toBeInTheDocument();
-      expect(screen.getByText('Generated Question B')).toBeInTheDocument();
-
-      const cacheKey = 'eea_header_search_seed_questions_/search';
-      const stored = JSON.parse(window.localStorage.getItem(cacheKey));
-      expect(stored.questions).toEqual([
-        'Generated Question A',
-        'Generated Question B',
-      ]);
-    });
-
-    it('renders skeleton lines matching maxToShow while loading', () => {
-      global.fetch = jest.fn(() => new Promise(() => {}));
-
-      const { container } = render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                  maxToShow: 5,
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
-      );
-
-      const skeletons = container.querySelectorAll('.suggestion-skeleton');
-      expect(skeletons).toHaveLength(5);
-    });
-
-    it('falls back to static suggestions when fetch fails', async () => {
-      global.fetch = jest.fn().mockRejectedValue(new Error('Network error'));
-
-      render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                  suggestions: ['Static Fallback Question'],
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
+      await waitFor(() =>
+        expect(cachedQuestions()).toEqual([
+          'Generated Question A',
+          'Generated Question B',
+        ]),
       );
 
       expect(
-        await screen.findByText('Static Fallback Question'),
-      ).toBeInTheDocument();
+        screen.queryByText('Generated Question A'),
+      ).not.toBeInTheDocument();
+      expect(screen.getByText('suggestion 1')).toBeInTheDocument();
+    });
+
+    it('shows generated questions immediately when there is no static fallback', async () => {
+      global.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Only Generated'] }),
+      });
+
+      renderPopup({ suggestions: [], maxToShow: 0 });
+
+      expect(await screen.findByText('Only Generated')).toBeInTheDocument();
+    });
+
+    it('keeps expired cached questions visible while regenerating', async () => {
+      seedCache(['Expired Question'], 120);
+      global.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Fresh Question'] }),
+      });
+
+      renderPopup({ seedQuestionsCacheMinutes: 60 });
+
+      expect(screen.getByText('Expired Question')).toBeInTheDocument();
+      expect(document.querySelector('.suggestion-skeleton')).toBeNull();
+
+      await waitFor(() =>
+        expect(cachedQuestions()).toEqual(['Fresh Question']),
+      );
+      expect(screen.getByText('Expired Question')).toBeInTheDocument();
+      expect(screen.queryByText('Fresh Question')).not.toBeInTheDocument();
+    });
+
+    it('keeps expired cached questions when generation fails', async () => {
+      seedCache(['Expired Question'], 120);
+      global.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
+
+      renderPopup({ seedQuestionsCacheMinutes: 60 });
+
+      await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1));
+
+      expect(screen.getByText('Expired Question')).toBeInTheDocument();
+      expect(cachedQuestions()).toEqual(['Expired Question']);
+    });
+
+    it('finishes generation after the popup is closed', async () => {
+      let resolveFetch;
+      global.fetch = vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+
+      const { unmount } = renderPopup();
+      await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1));
+      const signal = global.fetch.mock.calls[0][1].signal;
+
+      unmount();
+
+      resolveFetch({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Background Question'] }),
+      });
+
+      await waitFor(() =>
+        expect(cachedQuestions()).toEqual(['Background Question']),
+      );
+      expect(signal.aborted).toBe(false);
+    });
+
+    it('falls back to static suggestions when fetch fails', async () => {
+      global.fetch = vi.fn().mockRejectedValue(new Error('Network error'));
+
+      renderPopup({ suggestions: ['Static Fallback Question'] });
+
+      expect(screen.getByText('Static Fallback Question')).toBeInTheDocument();
+      expect(document.querySelector('.suggestion-skeleton')).toBeNull();
+    });
+
+    it('shows the newly cached questions on the next open without fetching again', async () => {
+      global.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Background Question'] }),
+      });
+
+      const first = renderPopup();
+      await waitFor(() =>
+        expect(cachedQuestions()).toEqual(['Background Question']),
+      );
+      // Not swapped under the current open
+      expect(screen.getByText('suggestion 1')).toBeInTheDocument();
+      first.unmount();
+
+      global.fetch = vi.fn();
+      renderPopup();
+
+      expect(screen.getByText('Background Question')).toBeInTheDocument();
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('aborts the request after 30 seconds', async () => {
+      vi.useFakeTimers();
+      let signal;
+      global.fetch = vi.fn((url, options) => {
+        signal = options.signal;
+        return new Promise(() => {});
+      });
+
+      renderPopup();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(30000);
+      });
+
+      expect(signal.aborted).toBe(true);
+      expect(screen.getByText('suggestion 1')).toBeInTheDocument();
+      expect(cachedQuestions()).toBeNull();
+      vi.useRealTimers();
+    });
+
+    it('encodes generated questions in the suggestion link', async () => {
+      global.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['What is CO2 & CH4?'] }),
+      });
+
+      renderPopup({ suggestions: [], maxToShow: 0 });
+
+      const link = await screen.findByText('What is CO2 & CH4?');
+      expect(link.getAttribute('href')).toBe(
+        '/search?q=What%20is%20CO2%20%26%20CH4%3F',
+      );
     });
   });
 });

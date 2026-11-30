@@ -12,15 +12,6 @@ import aiSearchIcon from '@eeacms/volto-eea-design-system/../theme/themes/eea/as
 import { useAISummaryToggle } from './useAISummaryToggle';
 import { getSearchInput, useHeaderSearchSuggestions } from './utils';
 
-const SKELETON_ITEMS = [
-  { id: 'suggestion-skeleton-180', width: 180 },
-  { id: 'suggestion-skeleton-240', width: 240 },
-  { id: 'suggestion-skeleton-160', width: 160 },
-  { id: 'suggestion-skeleton-220', width: 220 },
-  { id: 'suggestion-skeleton-190', width: 190 },
-  { id: 'suggestion-skeleton-230', width: 230 },
-];
-
 const serializeAction = (action, location) => {
   if (action.type === 'info' && isArray(action.content)) {
     const matchedContent =
@@ -64,11 +55,11 @@ function HeaderSearchPopUp({
 }) {
   const nodeRef = React.useRef();
 
-  const searchInput = getSearchInput(headerSearchBox, location);
+  const searchInput = getSearchInput(headerSearchBox || [], location);
   // A search box with hideActions shows no info text or buttons below it
   const actions = searchInput.hideActions
     ? []
-    : headerSearchBox
+    : (headerSearchBox || [])
         .filter((v) => ['info', 'button-link'].includes(v.type))
         .map((v) => serializeAction(v, location)) || [];
 
@@ -79,10 +70,9 @@ function HeaderSearchPopUp({
     queryParam = 'q',
     placeholder = 'Search',
     suggestionsTitle,
-    maxToShow,
   } = searchInput;
 
-  const { suggestions: visibleSuggestions, isLoading } =
+  const { suggestions: visibleSuggestions } =
     useHeaderSearchSuggestions(searchInput);
 
   const siteUseAISearchIcon = useSelector(
@@ -151,33 +141,21 @@ function HeaderSearchPopUp({
               fluid
             />
           </form>
-          {(visibleSuggestions?.length > 0 || isLoading) && (
+          {visibleSuggestions?.length > 0 && (
             <div className="search-suggestions">
               {suggestionsTitle && <h4>{suggestionsTitle}</h4>}
 
               <List>
-                {isLoading
-                  ? SKELETON_ITEMS.slice(0, maxToShow || 6).map((skeleton) => (
-                      <List.Item
-                        key={skeleton.id}
-                        className="suggestion-skeleton"
-                      >
-                        <span
-                          className="suggestion-skeleton-line"
-                          style={{ width: `${skeleton.width}px` }}
-                        />
-                      </List.Item>
-                    ))
-                  : visibleSuggestions.map((item) => (
-                      <List.Item key={item}>
-                        <Link
-                          to={`${path}?${queryParam}=${item}`}
-                          onClick={() => onClickHandler(item)}
-                        >
-                          {item}
-                        </Link>
-                      </List.Item>
-                    ))}
+                {visibleSuggestions.map((item) => (
+                  <List.Item key={item}>
+                    <Link
+                      to={`${path}?${queryParam}=${encodeURIComponent(item)}`}
+                      onClick={() => onClickHandler(item)}
+                    >
+                      {item}
+                    </Link>
+                  </List.Item>
+                ))}
               </List>
             </div>
           )}

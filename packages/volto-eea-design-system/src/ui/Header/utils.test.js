@@ -9,8 +9,13 @@ import {
   numbersToMenuItemColumns,
   getRandomItems,
   normalizeTopics,
+  readCachedQuestions,
   loadCachedQuestions,
   saveCachedQuestions,
+  prefetchHeaderSeedQuestions,
+  resetHeaderSeedQuestionsStore,
+  subscribeHeaderSeedQuestions,
+  HEADER_SEED_QUESTIONS_FAILURE_COOLDOWN_MS,
   DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES,
 } from './utils';
 
@@ -342,6 +347,19 @@ describe('Header utils', () => {
       const result = getRandomItems(items, 3);
       expect(result).toHaveLength(3);
     });
+
+    test('returns every item when max is not a positive number', () => {
+      const items = ['a', 'b', 'c'];
+      expect(getRandomItems(items)).toHaveLength(3);
+      expect(getRandomItems(items, 0)).toHaveLength(3);
+      expect(getRandomItems(items, undefined)).toHaveLength(3);
+    });
+
+    test('does not mutate the input array', () => {
+      const items = ['a', 'b', 'c'];
+      getRandomItems(items, 2);
+      expect(items).toEqual(['a', 'b', 'c']);
+    });
   });
 
   describe('normalizeTopics', () => {
@@ -414,6 +432,333 @@ describe('Header utils', () => {
 
       mockStorage['empty-questions'] = JSON.stringify({ questions: [] });
       expect(loadCachedQuestions('empty-questions')).toBeNull();
+    });
+
+    test('dedupes questions when saving', () => {
+      saveCachedQuestions('dedupe-key', ['Q1?', 'Q1?', 'Q2?']);
+      expect(loadCachedQuestions('dedupe-key')).toEqual(['Q1?', 'Q2?']);
+    });
+  });
+
+  describe('readCachedQuestions', () => {
+    let mockStorage = {};
+
+    beforeEach(() => {
+      mockStorage = {};
+      Object.defineProperty(window, 'localStorage', {
+        value: {
+          getItem: jest.fn((key) => mockStorage[key] || null),
+          setItem: jest.fn((key, val) => {
+            mockStorage[key] = val;
+          }),
+          removeItem: jest.fn((key) => {
+            delete mockStorage[key];
+          }),
+        },
+        writable: true,
+      });
+    });
+
+    test('returns null when there is no entry', () => {
+      expect(readCachedQuestions('missing-key')).toBeNull();
+    });
+
+    test('reports a fresh entry as not expired', () => {
+      saveCachedQuestions('fresh-key', ['Q1?']);
+      const entry = readCachedQuestions('fresh-key');
+      expect(entry.questions).toEqual(['Q1?']);
+      expect(entry.isExpired).toBe(false);
+      expect(entry.ageMs).toBeGreaterThanOrEqual(0);
+    });
+
+    test('returns expired entries instead of discarding them', () => {
+      mockStorage['stale-key'] = JSON.stringify({
+        timestamp: Date.now() - 120 * 60 * 1000,
+        questions: ['Stale Q?'],
+      });
+
+      const entry = readCachedQuestions('stale-key', 60);
+      expect(entry.questions).toEqual(['Stale Q?']);
+      expect(entry.isExpired).toBe(true);
+    });
+
+    test('treats the TTL boundary as expired', () => {
+      const timestamp = Date.now() - 60 * 60 * 1000;
+      mockStorage['boundary-key'] = JSON.stringify({
+        timestamp,
+        questions: ['Boundary Q?'],
+      });
+
+      expect(readCachedQuestions('boundary-key', 60).isExpired).toBe(true);
+    });
+
+    test('returns null when localStorage throws', () => {
+      const previous = Object.getOwnPropertyDescriptor(window, 'localStorage');
+      Object.defineProperty(window, 'localStorage', {
+        get() {
+          throw new Error('storage disabled');
+        },
+        configurable: true,
+      });
+
+      expect(readCachedQuestions('throwing-key')).toBeNull();
+
+      Object.defineProperty(window, 'localStorage', previous);
+    });
+
+    test('drops non-string and empty questions on read', () => {
+      mockStorage['dirty-key'] = JSON.stringify({
+        timestamp: Date.now(),
+        questions: ['Q1?', '', null, 42, 'Q1?'],
+      });
+      expect(readCachedQuestions('dirty-key').questions).toEqual(['Q1?']);
+    });
+  });
+
+  describe('prefetchHeaderSeedQuestions', () => {
+    let mockStorage = {};
+    let originalFetch;
+
+    const searchInput = {
+      path: '/search',
+      enableGeneratedSeedQuestions: true,
+      topics: ['Water'],
+      maxToShow: 2,
+    };
+    const cacheKey = 'eea_header_search_seed_questions_/search';
+
+    const seedCache = (questions, ageMinutes = 0) => {
+      mockStorage[cacheKey] = JSON.stringify({
+        timestamp: Date.now() - ageMinutes * 60 * 1000,
+        questions,
+      });
+    };
+
+    const cachedQuestions = () => {
+      const raw = mockStorage[cacheKey];
+      return raw ? JSON.parse(raw).questions : null;
+    };
+
+    beforeEach(() => {
+      mockStorage = {};
+      originalFetch = global.fetch;
+      resetHeaderSeedQuestionsStore();
+      Object.defineProperty(window, 'localStorage', {
+        value: {
+          getItem: jest.fn((key) => mockStorage[key] || null),
+          setItem: jest.fn((key, val) => {
+            mockStorage[key] = val;
+          }),
+          removeItem: jest.fn((key) => {
+            delete mockStorage[key];
+          }),
+        },
+        writable: true,
+      });
+    });
+
+    afterEach(() => {
+      global.fetch = originalFetch;
+      resetHeaderSeedQuestionsStore();
+    });
+
+    test('returns cached questions without fetching when fresh', async () => {
+      seedCache(['Cached Q?']);
+      global.fetch = jest.fn();
+
+      await expect(prefetchHeaderSeedQuestions(searchInput)).resolves.toEqual([
+        'Cached Q?',
+      ]);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test('fetches and caches for a missing entry', async () => {
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Q1?', 'Q1?', 'Q2?'] }),
+      });
+
+      await expect(prefetchHeaderSeedQuestions(searchInput)).resolves.toEqual([
+        'Q1?',
+        'Q2?',
+      ]);
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/_rq/questions',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ topics: ['Water'], count: 2 }),
+        }),
+      );
+      expect(cachedQuestions()).toEqual(['Q1?', 'Q2?']);
+    });
+
+    test('dedupes concurrent requests', async () => {
+      let resolveFetch;
+      global.fetch = jest.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+
+      const first = prefetchHeaderSeedQuestions(searchInput);
+      const second = prefetchHeaderSeedQuestions(searchInput);
+
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(first).toBe(second);
+
+      resolveFetch({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Q1?'] }),
+      });
+      await expect(first).resolves.toEqual(['Q1?']);
+    });
+
+    test('keeps expired questions and does not write on failure', async () => {
+      seedCache(['Expired Q?'], 120);
+      global.fetch = jest.fn().mockRejectedValue(new Error('Network error'));
+
+      await expect(
+        prefetchHeaderSeedQuestions({
+          ...searchInput,
+          seedQuestionsCacheMinutes: 60,
+        }),
+      ).resolves.toBeNull();
+      expect(cachedQuestions()).toEqual(['Expired Q?']);
+    });
+
+    test('treats a non-OK response as a failure', async () => {
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 500,
+        json: () => Promise.resolve({ questions: ['Ignored'] }),
+      });
+
+      await expect(
+        prefetchHeaderSeedQuestions(searchInput),
+      ).resolves.toBeNull();
+      expect(cachedQuestions()).toBeNull();
+    });
+
+    test('treats an empty response as a failure', async () => {
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: [] }),
+      });
+
+      await expect(
+        prefetchHeaderSeedQuestions(searchInput),
+      ).resolves.toBeNull();
+      expect(cachedQuestions()).toBeNull();
+    });
+
+    test('skips the request during the failure cooldown', async () => {
+      global.fetch = jest.fn().mockRejectedValue(new Error('Network error'));
+
+      await prefetchHeaderSeedQuestions(searchInput);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+
+      await prefetchHeaderSeedQuestions(searchInput);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+
+      const realNow = Date.now();
+      jest
+        .spyOn(Date, 'now')
+        .mockReturnValue(
+          realNow + HEADER_SEED_QUESTIONS_FAILURE_COOLDOWN_MS + 1,
+        );
+
+      await prefetchHeaderSeedQuestions(searchInput);
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+
+      Date.now.mockRestore();
+    });
+
+    test('never aborts the request on behalf of a caller', async () => {
+      let resolveFetch;
+      global.fetch = jest.fn(
+        (url, options) =>
+          new Promise((resolve) => {
+            expect(options.signal).toBeDefined();
+            resolveFetch = resolve;
+          }),
+      );
+
+      const promise = prefetchHeaderSeedQuestions(searchInput);
+      const signal = global.fetch.mock.calls[0][1].signal;
+
+      resolveFetch({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Q1?'] }),
+      });
+      await promise;
+
+      expect(signal.aborted).toBe(false);
+    });
+
+    test('notifies subscribers only on success', async () => {
+      const listener = jest.fn();
+      const unsubscribe = subscribeHeaderSeedQuestions(cacheKey, listener);
+
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Q1?'] }),
+      });
+      await prefetchHeaderSeedQuestions(searchInput);
+      expect(listener).toHaveBeenCalledTimes(1);
+      unsubscribe();
+
+      resetHeaderSeedQuestionsStore();
+      delete mockStorage[cacheKey];
+      const failingListener = jest.fn();
+      const unsubscribeFailing = subscribeHeaderSeedQuestions(
+        cacheKey,
+        failingListener,
+      );
+
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ questions: [] }),
+      });
+      await prefetchHeaderSeedQuestions(searchInput);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(failingListener).not.toHaveBeenCalled();
+
+      unsubscribeFailing();
+    });
+
+    test('ignores a request that settles after the store is reset', async () => {
+      const listener = jest.fn();
+      subscribeHeaderSeedQuestions(cacheKey, listener);
+
+      let resolveFetch;
+      global.fetch = jest.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+
+      const pending = prefetchHeaderSeedQuestions(searchInput);
+      resetHeaderSeedQuestionsStore();
+
+      resolveFetch({
+        ok: true,
+        json: () => Promise.resolve({ questions: ['Q1?'] }),
+      });
+      await pending;
+
+      expect(listener).not.toHaveBeenCalled();
+      expect(cachedQuestions()).toBeNull();
+    });
+
+    test('does nothing when the feature is disabled', async () => {
+      global.fetch = jest.fn();
+
+      await expect(
+        prefetchHeaderSeedQuestions({ path: '/search' }),
+      ).resolves.toBeNull();
+      expect(global.fetch).not.toHaveBeenCalled();
     });
   });
 });
