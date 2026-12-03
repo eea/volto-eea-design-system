@@ -62,11 +62,20 @@ jobs:
           fi
           exit "${status}"
 
+      - name: Pull the backend image
+        run: |
+          for attempt in 1 2 3; do
+            if docker pull eeacms/plone-backend; then exit 0; fi
+            echo "pull failed (attempt ${attempt}), retrying in 20s"
+            sleep 20
+          done
+          exit 1
+
       - name: Integration tests
         id: integration
         run: |
           docker network create "${NETWORK}"
-          docker run --pull always -d \
+          docker run -d \
             --network "${NETWORK}" \
             --name plone \
             -e SITE=Plone \
@@ -129,11 +138,20 @@ jobs:
             --build-arg ADDON_PATH="${ADDON_PATH}" \
             -t "${IMAGE}" .
 
+      - name: Pull the backend image
+        run: |
+          for attempt in 1 2 3; do
+            if docker pull eeacms/plone-backend; then exit 0; fi
+            echo "pull failed (attempt ${attempt}), retrying in 20s"
+            sleep 20
+          done
+          exit 1
+
       - name: Integration tests
         id: integration
         run: |
           docker network create "${NETWORK}"
-          docker run --pull always -d \
+          docker run -d \
             --network "${NETWORK}" \
             --name plone \
             -e SITE=Plone \
