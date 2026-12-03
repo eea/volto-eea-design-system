@@ -3,6 +3,7 @@
 *******************************/
 
 .accordion.inverted > .title,
+.accordion.inverted > .accordion-heading > .title,
 .accordion > .filter {
   background-color: var(--bg-color, transparent);
 }
@@ -29,7 +30,8 @@
     color: @titleColorHover !important;
   }
 
-  > .title {
+  > .title,
+  > .accordion-heading > .title {
     display: flex;
     align-items: center;
     justify-content: @titleJustifyContent;
@@ -77,7 +79,8 @@
     }
   }
 
-  > .title.active {
+  > .title.active,
+  > .accordion-heading > .title.active {
     border-bottom: @activeTitleBorderBottom;
     background-color: @activeTitleBackground;
     color: @activeTitleColor;
@@ -145,7 +148,9 @@
    Variations
 ---------------*/
 .ui.accordion[class*='ary'] > .active.title,
+.ui.accordion[class*='ary'] > .accordion-heading > .active.title,
 .ui.accordion[class*='ary'].inverted > .title,
+.ui.accordion[class*='ary'].inverted > .accordion-heading > .title,
 .ui.accordion[class*='ary'].inverted > .icon,
 .ui.accordion[class*='ary'] > .filter {
   --text-color-hover: white;
@@ -154,10 +159,14 @@
 
 /* Primary */
 .ui.accordion.primary > .active.title,
+.ui.accordion.primary > .accordion-heading > .active.title,
 .ui.accordion.primary.inverted > .title,
+.ui.accordion.primary.inverted > .accordion-heading > .title,
 .ui.accordion.primary > .filter,
 .ui.accordion.secondary.primary > .active.title,
+.ui.accordion.secondary.primary > .accordion-heading > .active.title,
 .ui.accordion.secondary.primary.inverted > .title,
+.ui.accordion.secondary.primary.inverted > .accordion-heading > .title,
 .ui.accordion.secondary.primary > .filter {
   --bg-color: @primaryColorCSSVar;
 }
@@ -170,7 +179,9 @@
 
 /* Secondary */
 .ui.accordion.secondary > .active.title,
+.ui.accordion.secondary > .accordion-heading > .active.title,
 .ui.accordion.secondary.inverted > .title,
+.ui.accordion.secondary.inverted > .accordion-heading > .title,
 .ui.accordion.secondary > .filter {
   --bg-color: @secondaryColorCSSVar;
 }
@@ -183,10 +194,14 @@
 
 /* Tertiary */
 .ui.accordion.tertiary > .active.title,
+.ui.accordion.tertiary > .accordion-heading > .active.title,
 .ui.accordion.tertiary.inverted > .title,
+.ui.accordion.tertiary.inverted > .accordion-heading > .title,
 .ui.accordion.tertiary > .filter,
 .ui.accordion.secondary.tertiary > .active.title,
+.ui.accordion.secondary.tertiary > .accordion-heading > .active.title,
 .ui.accordion.secondary.tertiary.inverted > .title,
+.ui.accordion.secondary.tertiary.inverted > .accordion-heading > .title,
 .ui.accordion.secondary.tertiary > .filter {
   --bg-color: @tertiaryColorCSSVar;
 }
