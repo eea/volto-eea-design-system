@@ -134,7 +134,7 @@ function getSecureRandomIndex(length) {
     crypto.getRandomValues(array);
     return array[0] % length;
   }
-  return Math.floor(Math.random() * length);
+  return 0;
 }
 
 /**
