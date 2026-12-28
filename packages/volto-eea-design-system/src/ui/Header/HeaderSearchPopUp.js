@@ -12,14 +12,7 @@ import aiSearchIcon from '@eeacms/volto-eea-design-system/../theme/themes/eea/as
 import { useAISummaryToggle } from './useAISummaryToggle';
 import { getSearchInput, useHeaderSearchSuggestions } from './utils';
 
-const SKELETON_ITEMS = [
-  { id: 'suggestion-skeleton-180', width: 180 },
-  { id: 'suggestion-skeleton-240', width: 240 },
-  { id: 'suggestion-skeleton-160', width: 160 },
-  { id: 'suggestion-skeleton-220', width: 220 },
-  { id: 'suggestion-skeleton-190', width: 190 },
-  { id: 'suggestion-skeleton-230', width: 230 },
-];
+const SKELETON_WIDTHS = [180, 240, 160, 220, 190, 230];
 
 const serializeAction = (action, location) => {
   if (action.type === 'info' && isArray(action.content)) {
@@ -64,11 +57,11 @@ function HeaderSearchPopUp({
 }) {
   const nodeRef = React.useRef();
 
-  const searchInput = getSearchInput(headerSearchBox, location);
+  const searchInput = getSearchInput(headerSearchBox || [], location);
   // A search box with hideActions shows no info text or buttons below it
   const actions = searchInput.hideActions
     ? []
-    : headerSearchBox
+    : (headerSearchBox || [])
         .filter((v) => ['info', 'button-link'].includes(v.type))
         .map((v) => serializeAction(v, location)) || [];
 
@@ -79,11 +72,14 @@ function HeaderSearchPopUp({
     queryParam = 'q',
     placeholder = 'Search',
     suggestionsTitle,
-    maxToShow,
   } = searchInput;
 
-  const { suggestions: visibleSuggestions, isLoading } =
-    useHeaderSearchSuggestions(searchInput);
+  const {
+    suggestions: visibleSuggestions,
+    isLoading,
+    placeholderCount,
+    hasStaticSuggestions,
+  } = useHeaderSearchSuggestions(searchInput);
 
   const siteUseAISearchIcon = useSelector(
     (state) =>
@@ -122,6 +118,12 @@ function HeaderSearchPopUp({
     onClose();
   };
 
+  const showSuggestions = visibleSuggestions?.length > 0 || isLoading;
+  const titleVisible = isLoading
+    ? hasStaticSuggestions
+    : visibleSuggestions?.length > 0;
+  const showTitle = Boolean(suggestionsTitle) && titleVisible;
+
   return (
     <div id="search-box" ref={nodeRef}>
       <div className="wrapper">
@@ -151,27 +153,30 @@ function HeaderSearchPopUp({
               fluid
             />
           </form>
-          {(visibleSuggestions?.length > 0 || isLoading) && (
+          {showSuggestions ? (
             <div className="search-suggestions">
-              {suggestionsTitle && <h4>{suggestionsTitle}</h4>}
+              {showTitle && <h4>{suggestionsTitle}</h4>}
 
-              <List>
+              <List aria-busy={isLoading ? 'true' : undefined}>
                 {isLoading
-                  ? SKELETON_ITEMS.slice(0, maxToShow || 6).map((skeleton) => (
+                  ? Array.from({ length: placeholderCount }).map((_, idx) => (
                       <List.Item
-                        key={skeleton.id}
+                        key={`suggestion-skeleton-${idx}`}
                         className="suggestion-skeleton"
+                        aria-hidden="true"
                       >
                         <span
                           className="suggestion-skeleton-line"
-                          style={{ width: `${skeleton.width}px` }}
+                          style={{
+                            width: `${SKELETON_WIDTHS[idx % SKELETON_WIDTHS.length]}px`,
+                          }}
                         />
                       </List.Item>
                     ))
                   : visibleSuggestions.map((item) => (
                       <List.Item key={item}>
                         <Link
-                          to={`${path}?${queryParam}=${item}`}
+                          to={`${path}?${queryParam}=${encodeURIComponent(item)}`}
                           onClick={() => onClickHandler(item)}
                         >
                           {item}
@@ -180,7 +185,7 @@ function HeaderSearchPopUp({
                     ))}
               </List>
             </div>
-          )}
+          ) : null}
         </Container>
         {actions?.length > 0 && (
           <div className="advanced-search">

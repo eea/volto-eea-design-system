@@ -1,9 +1,14 @@
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { createMemoryHistory } from 'history';
 import { Router } from 'react-router-dom';
 import { Provider } from 'react-redux';
 import HeaderSearchPopUp from './HeaderSearchPopUp';
+import {
+  STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS,
+  GENERATED_QUESTIONS_TIMEOUT_MS,
+  MAX_SUGGESTION_PLACEHOLDERS,
+} from './utils';
 import '@testing-library/jest-dom';
 import searchLineIcon from '@eeacms/volto-eea-design-system/../theme/themes/eea/assets/images/Header/search-line.svg';
 import aiSearchIcon from '@eeacms/volto-eea-design-system/../theme/themes/eea/assets/images/Header/ai-search.svg';
@@ -186,7 +191,7 @@ describe('HeaderSearchPopUp', () => {
     );
     fireEvent.click(screen.getByText('suggestion 1'));
     expect(history.location.pathname).toBe('/');
-    expect(history.location.search).toBe('?q=suggestion 1');
+    expect(history.location.search).toBe('?q=suggestion%201');
   });
 
   it('should handle keydown events on search action button', () => {
@@ -420,189 +425,794 @@ describe('HeaderSearchPopUp', () => {
     let originalFetch;
     let originalLocalStorage;
 
-    // The seed questions cache needs a working localStorage, but the Volto 19
-    // test setup stubs it with no-op mocks (see the note at the top). Use an
-    // in-memory storage for these tests and restore the setup's one after.
-    const createMemoryStorage = () => {
-      let store = {};
+    const flushPromises = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const controllableFetch = ({ rejectOnAbort = false } = {}) => {
+      let resolveFetch;
+      let rejectFetch;
+      const promise = new Promise((resolve, reject) => {
+        resolveFetch = resolve;
+        rejectFetch = reject;
+      });
+      const fetchMock = vi.fn((url, options) => {
+        if (rejectOnAbort && options?.signal) {
+          options.signal.addEventListener('abort', () => {
+            const error = new Error('The operation was aborted.');
+            error.name = 'AbortError';
+            rejectFetch(error);
+          });
+        }
+        return promise;
+      });
+      global.fetch = fetchMock;
       return {
-        getItem: (key) => (key in store ? store[key] : null),
-        setItem: (key, value) => {
-          store[key] = String(value);
+        fetchMock,
+        signal: () => fetchMock.mock.calls[0][1]?.signal,
+        body: () => JSON.parse(fetchMock.mock.calls[0][1].body),
+        resolveWith: (data, { ok = true } = {}) =>
+          resolveFetch({
+            ok,
+            json: () => Promise.resolve(data),
+          }),
+        rejectWith: (error) => rejectFetch(error),
+      };
+    };
+
+    const popupTree = (headerSearchBox) => (
+      <Provider store={mockStore}>
+        <Router history={history}>
+          <HeaderSearchPopUp
+            headerSearchBox={headerSearchBox}
+            onClose={mockOnClose}
+            triggerRefs={[]}
+          />
+        </Router>
+      </Provider>
+    );
+
+    const searchInputEntry = (entry = {}) => ({
+      ...sampleHeaderSearchBox[0],
+      enableGeneratedSeedQuestions: true,
+      ...entry,
+    });
+
+    const renderPopup = (entry = {}) =>
+      render(popupTree([searchInputEntry(entry)]));
+
+    const isListBusy = (root) =>
+      root
+        .querySelector('.search-suggestions .ui.list')
+        ?.getAttribute('aria-busy') === 'true';
+
+    const skeletonRows = (root) =>
+      root.querySelectorAll('.suggestion-skeleton');
+
+    const SEED_QUESTION_CACHE_PREFIX = 'eea_header_search_seed_questions_';
+
+    const installLocalStorageSpy = (initial = {}) => {
+      const store = { ...initial };
+      const getItem = vi.fn((key) => (key in store ? store[key] : null));
+      const setItem = vi.fn((key, value) => {
+        store[key] = String(value);
+      });
+      const removeItem = vi.fn((key) => {
+        delete store[key];
+      });
+      const clear = vi.fn(() => {
+        Object.keys(store).forEach((key) => delete store[key]);
+      });
+      const storage = { getItem, setItem, removeItem, clear };
+      let accesses = 0;
+      Object.defineProperty(window, 'localStorage', {
+        get() {
+          accesses += 1;
+          return storage;
         },
-        removeItem: (key) => {
-          delete store[key];
-        },
-        clear: () => {
-          store = {};
-        },
+        configurable: true,
+      });
+      const seedCalls = () =>
+        [...getItem.mock.calls, ...setItem.mock.calls, ...removeItem.mock.calls]
+          .map(([key]) => key)
+          .filter((key) => String(key).startsWith(SEED_QUESTION_CACHE_PREFIX));
+      return {
+        getItem,
+        setItem,
+        removeItem,
+        clear,
+        accesses: () => accesses,
+        seedCalls,
       };
     };
 
     beforeEach(() => {
-      originalLocalStorage = window.localStorage;
-      vi.stubGlobal('localStorage', createMemoryStorage());
       originalFetch = global.fetch;
+      originalLocalStorage = Object.getOwnPropertyDescriptor(
+        window,
+        'localStorage',
+      );
     });
 
     afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
       global.fetch = originalFetch;
-      vi.stubGlobal('localStorage', originalLocalStorage);
+      if (originalLocalStorage) {
+        Object.defineProperty(window, 'localStorage', originalLocalStorage);
+      }
     });
 
-    it('does not call fetch when enableGeneratedSeedQuestions is false or omitted', () => {
-      global.fetch = jest.fn();
+    it('shows loading placeholders with wait:false and then the generated questions when static suggestions exist', async () => {
+      const fetch = controllableFetch();
+      const { container } = renderPopup({
+        topics: ['Climate change', 'Air pollution'],
+        maxToShow: 4,
+      });
 
-      render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={sampleHeaderSearchBox}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
-      );
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetch.body()).toEqual({
+        topics: ['Climate change', 'Air pollution'],
+        count: 4,
+        wait: false,
+      });
 
-      expect(global.fetch).not.toHaveBeenCalled();
+      const skeletons = skeletonRows(container);
+      expect(skeletons).toHaveLength(3);
+      skeletons.forEach((row) => {
+        expect(row).toHaveAttribute('aria-hidden', 'true');
+      });
+      expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
+      expect(screen.queryByText('suggestion 1')).not.toBeInTheDocument();
+      expect(isListBusy(container)).toBe(true);
+
+      await act(async () => {
+        fetch.resolveWith({
+          questions: ['Generated Question A', 'Generated Question B'],
+        });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Generated Question A')).toBeInTheDocument();
+      expect(screen.getByText('Generated Question B')).toBeInTheDocument();
+      expect(screen.queryByText('suggestion 1')).not.toBeInTheDocument();
+      expect(skeletonRows(container)).toHaveLength(0);
+      expect(isListBusy(container)).toBe(false);
       expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
     });
 
-    it('uses cached seed questions from localStorage without calling fetch', () => {
-      global.fetch = jest.fn();
-      const cacheKey = 'eea_header_search_seed_questions_/search';
-      window.localStorage.setItem(
-        cacheKey,
-        JSON.stringify({
-          timestamp: Date.now(),
-          questions: ['Cached Question 1', 'Cached Question 2'],
-        }),
-      );
+    it('does not read or write localStorage and keeps working with the removed seedQuestionsCacheMinutes option', async () => {
+      const storage = installLocalStorageSpy();
 
-      render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
-      );
-
-      expect(global.fetch).not.toHaveBeenCalled();
-      expect(screen.getByText('Cached Question 1')).toBeInTheDocument();
-      expect(screen.getByText('Cached Question 2')).toBeInTheDocument();
-    });
-
-    it('fetches seed questions from /_rq/questions when cache is missing or expired and saves to localStorage', async () => {
-      global.fetch = jest.fn().mockResolvedValue({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            questions: ['Generated Question A', 'Generated Question B'],
-          }),
+      const fetch = controllableFetch();
+      renderPopup({
+        seedQuestionsCacheMinutes: 60,
+        suggestions: [],
+        maxToShow: 2,
       });
 
-      render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                  topics: ['Climate change', 'Air pollution'],
-                  maxToShow: 4,
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
-      );
+      expect(fetch.body()).toEqual({ topics: [], count: 2 });
 
-      expect(global.fetch).toHaveBeenCalledWith(
-        '/_rq/questions',
-        expect.objectContaining({
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            topics: ['Climate change', 'Air pollution'],
-            count: 4,
-          }),
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Generated Q1'] });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Generated Q1')).toBeInTheDocument();
+      expect(storage.seedCalls()).toEqual([]);
+      expect(storage.accesses()).toBe(0);
+    });
+
+    it('ignores old cached entries in localStorage', async () => {
+      const storage = installLocalStorageSpy({
+        [`${SEED_QUESTION_CACHE_PREFIX}/search`]: JSON.stringify({
+          timestamp: Date.now(),
+          questions: ['Old Cached Question'],
         }),
-      );
+      });
 
-      const generatedLink = await screen.findByText('Generated Question A');
-      expect(generatedLink).toBeInTheDocument();
-      expect(screen.getByText('Generated Question B')).toBeInTheDocument();
+      const fetch = controllableFetch();
+      renderPopup();
 
-      const cacheKey = 'eea_header_search_seed_questions_/search';
-      const stored = JSON.parse(window.localStorage.getItem(cacheKey));
-      expect(stored.questions).toEqual([
-        'Generated Question A',
-        'Generated Question B',
-      ]);
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetch.body().wait).toBe(false);
+      expect(screen.queryByText('Old Cached Question')).not.toBeInTheDocument();
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Fresh Generated Question'] });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Fresh Generated Question')).toBeInTheDocument();
+      expect(screen.queryByText('Old Cached Question')).not.toBeInTheDocument();
+      expect(storage.seedCalls()).toEqual([]);
+      expect(storage.getItem).not.toHaveBeenCalled();
+      expect(storage.setItem).not.toHaveBeenCalled();
     });
 
-    it('renders skeleton lines matching maxToShow while loading', () => {
-      global.fetch = jest.fn(() => new Promise(() => {}));
+    it('uses the static suggestions count for placeholders, capped at 6', () => {
+      const fetch = controllableFetch();
+      const { container, unmount } = renderPopup({
+        suggestions: Array.from({ length: 9 }, (_, index) => `Static ${index}`),
+        maxToShow: 9,
+      });
+      expect(skeletonRows(container)).toHaveLength(MAX_SUGGESTION_PLACEHOLDERS);
+      unmount();
 
-      const { container } = render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                  maxToShow: 5,
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
-      );
-
-      const skeletons = container.querySelectorAll('.suggestion-skeleton');
-      expect(skeletons).toHaveLength(5);
+      const fetchTwo = controllableFetch();
+      const { container: twoContainer } = renderPopup({
+        suggestions: ['Static A', 'Static B'],
+        maxToShow: 8,
+      });
+      expect(skeletonRows(twoContainer)).toHaveLength(2);
+      expect(fetchTwo.fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
     });
 
-    it('falls back to static suggestions when fetch fails', async () => {
-      global.fetch = jest.fn().mockRejectedValue(new Error('Network error'));
+    it('shows the title during loading only if static suggestions exist', async () => {
+      const fetch = controllableFetch();
+      const first = renderPopup({ suggestionsTitle: 'Suggestions Title' });
+      expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
 
-      render(
-        <Provider store={mockStore}>
-          <Router history={history}>
-            <HeaderSearchPopUp
-              headerSearchBox={[
-                {
-                  ...sampleHeaderSearchBox[0],
-                  enableGeneratedSeedQuestions: true,
-                  suggestions: ['Static Fallback Question'],
-                },
-              ]}
-              onClose={mockOnClose}
-              triggerRefs={[]}
-            />
-          </Router>
-        </Provider>,
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Generated Q1'] });
+        await flushPromises();
+      });
+      expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
+      first.unmount();
+
+      const noStaticFetch = controllableFetch();
+      render(popupTree([searchInputEntry({ suggestions: [], maxToShow: 2 })]));
+      expect(screen.queryByText('Suggestions Title')).not.toBeInTheDocument();
+
+      await act(async () => {
+        noStaticFetch.resolveWith({ questions: ['Generated Q2'] });
+        await flushPromises();
+      });
+      expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
+    });
+
+    it('shows the static suggestions at once on an empty or pending answer', async () => {
+      vi.useFakeTimers();
+      const pendingFetch = controllableFetch();
+      const { container: pendingContainer } = renderPopup({
+        suggestions: ['Pending Fallback'],
+        maxToShow: 1,
+      });
+
+      await act(async () => {
+        pendingFetch.resolveWith({ questions: [], pending: true });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Pending Fallback')).toBeInTheDocument();
+      expect(skeletonRows(pendingContainer)).toHaveLength(0);
+      expect(isListBusy(pendingContainer)).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const emptyFetch = controllableFetch();
+      const { container: emptyContainer } = renderPopup({
+        suggestions: ['Empty Fallback'],
+        maxToShow: 1,
+      });
+
+      await act(async () => {
+        emptyFetch.resolveWith({ questions: [] });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Empty Fallback')).toBeInTheDocument();
+      expect(skeletonRows(emptyContainer)).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('shows the static suggestions at once when the request fails', async () => {
+      vi.useFakeTimers();
+      const rejectingFetch = controllableFetch();
+      const { container: rejectingContainer } = renderPopup({
+        suggestions: ['Network Fallback'],
+        maxToShow: 1,
+      });
+
+      await act(async () => {
+        rejectingFetch.rejectWith(new Error('Network error'));
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Network Fallback')).toBeInTheDocument();
+      expect(skeletonRows(rejectingContainer)).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const nonOkFetch = controllableFetch();
+      const { container: nonOkContainer } = renderPopup({
+        suggestions: ['Non-ok Fallback'],
+        maxToShow: 1,
+      });
+
+      await act(async () => {
+        nonOkFetch.resolveWith({ questions: ['Ignored Q'] }, { ok: false });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Non-ok Fallback')).toBeInTheDocument();
+      expect(screen.queryByText('Ignored Q')).not.toBeInTheDocument();
+      expect(skeletonRows(nonOkContainer)).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('aborts and shows the static suggestions after 2 s and not before', () => {
+      vi.useFakeTimers();
+      const fetch = controllableFetch();
+      const { container } = renderPopup({
+        suggestions: ['Timeout Fallback'],
+        maxToShow: 1,
+      });
+      const signal = fetch.signal();
+      expect(signal).toBeDefined();
+      expect(signal.aborted).toBe(false);
+
+      act(() => {
+        vi.advanceTimersByTime(STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS - 1);
+      });
+      expect(skeletonRows(container)).toHaveLength(1);
+      expect(screen.queryByText('Timeout Fallback')).not.toBeInTheDocument();
+      expect(isListBusy(container)).toBe(true);
+      expect(signal.aborted).toBe(false);
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(signal.aborted).toBe(true);
+      expect(screen.getByText('Timeout Fallback')).toBeInTheDocument();
+      expect(skeletonRows(container)).toHaveLength(0);
+      expect(isListBusy(container)).toBe(false);
+    });
+
+    it('ignores a late answer after the 2 s fallback is shown', async () => {
+      vi.useFakeTimers();
+      const fetch = controllableFetch();
+      renderPopup({ suggestions: ['Kept Fallback'], maxToShow: 1 });
+
+      act(() => {
+        vi.advanceTimersByTime(STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS);
+      });
+      expect(screen.getByText('Kept Fallback')).toBeInTheDocument();
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Late Generated Q'] });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Kept Fallback')).toBeInTheDocument();
+      expect(screen.queryByText('Late Generated Q')).not.toBeInTheDocument();
+    });
+
+    it('does not send wait and keeps loading until the answer when there are no static suggestions', async () => {
+      const fetch = controllableFetch();
+      const { container } = renderPopup({
+        suggestions: [],
+        maxToShow: 4,
+        topics: ['Water'],
+        suggestionsTitle: 'Suggestions Title',
+      });
+
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetch.body()).toEqual({ topics: ['Water'], count: 4 });
+      expect('wait' in fetch.body()).toBe(false);
+      expect(skeletonRows(container)).toHaveLength(4);
+      expect(isListBusy(container)).toBe(true);
+      expect(screen.queryByText('Suggestions Title')).not.toBeInTheDocument();
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Generated Q1'] });
+        await flushPromises();
+      });
+
+      expect(screen.getByText('Generated Q1')).toBeInTheDocument();
+      expect(skeletonRows(container)).toHaveLength(0);
+      expect(isListBusy(container)).toBe(false);
+      expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
+    });
+
+    it('uses maxToShow for placeholders when there are no static suggestions, capped at 6', () => {
+      const fetch = controllableFetch();
+      const { container, unmount } = renderPopup({
+        suggestions: [],
+        maxToShow: 8,
+      });
+      expect(skeletonRows(container)).toHaveLength(MAX_SUGGESTION_PLACEHOLDERS);
+      expect(fetch.body().count).toBe(8);
+      unmount();
+
+      const defaultedFetch = controllableFetch();
+      const { container: defaultedContainer } = renderPopup({
+        suggestions: [],
+        maxToShow: undefined,
+      });
+      expect(skeletonRows(defaultedContainer)).toHaveLength(
+        MAX_SUGGESTION_PLACEHOLDERS,
+      );
+      expect(defaultedFetch.body().count).toBe(6);
+    });
+
+    it('shows nothing and stops loading when there are no static suggestions and the answer is empty or an error', async () => {
+      const emptyFetch = controllableFetch();
+      const { container: emptyContainer } = renderPopup({
+        suggestions: [],
+        maxToShow: 2,
+        suggestionsTitle: 'Suggestions Title',
+      });
+
+      await act(async () => {
+        emptyFetch.resolveWith({ questions: [] });
+        await flushPromises();
+      });
+
+      expect(emptyContainer.querySelector('.search-suggestions')).toBeNull();
+      expect(skeletonRows(emptyContainer)).toHaveLength(0);
+      expect(screen.queryByText('Suggestions Title')).not.toBeInTheDocument();
+
+      const failingFetch = controllableFetch();
+      const { container: failingContainer } = renderPopup({
+        suggestions: [],
+        maxToShow: 2,
+      });
+
+      await act(async () => {
+        failingFetch.rejectWith(new Error('Network error'));
+        await flushPromises();
+      });
+
+      expect(failingContainer.querySelector('.search-suggestions')).toBeNull();
+      expect(skeletonRows(failingContainer)).toHaveLength(0);
+
+      const nonOkFetch = controllableFetch();
+      const { container: nonOkContainer } = renderPopup({
+        suggestions: [],
+        maxToShow: 2,
+      });
+
+      await act(async () => {
+        nonOkFetch.resolveWith({ questions: ['Ignored Q'] }, { ok: false });
+        await flushPromises();
+      });
+
+      expect(nonOkContainer.querySelector('.search-suggestions')).toBeNull();
+      expect(screen.queryByText('Ignored Q')).not.toBeInTheDocument();
+    });
+
+    it('gives up after 65 s and not before when there are no static suggestions, showing nothing and aborting the request', () => {
+      vi.useFakeTimers();
+      const fetch = controllableFetch();
+      const { container } = renderPopup({
+        suggestions: [],
+        maxToShow: 2,
+        suggestionsTitle: 'Suggestions Title',
+      });
+      const signal = fetch.signal();
+      expect(signal).toBeDefined();
+
+      act(() => {
+        vi.advanceTimersByTime(GENERATED_QUESTIONS_TIMEOUT_MS - 1);
+      });
+      expect(skeletonRows(container)).toHaveLength(2);
+      expect(isListBusy(container)).toBe(true);
+      expect(screen.queryByText('Suggestions Title')).not.toBeInTheDocument();
+      expect(signal.aborted).toBe(false);
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(signal.aborted).toBe(true);
+      expect(container.querySelector('.search-suggestions')).toBeNull();
+      expect(skeletonRows(container)).toHaveLength(0);
+      expect(screen.queryByText('Suggestions Title')).not.toBeInTheDocument();
+    });
+
+    it('ignores a late answer after giving up at 65 s', async () => {
+      vi.useFakeTimers();
+      const fetch = controllableFetch();
+      const { container } = renderPopup({ suggestions: [], maxToShow: 2 });
+
+      act(() => {
+        vi.advanceTimersByTime(GENERATED_QUESTIONS_TIMEOUT_MS);
+      });
+      expect(container.querySelector('.search-suggestions')).toBeNull();
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Too Late Q'] });
+        await flushPromises();
+      });
+
+      expect(screen.queryByText('Too Late Q')).not.toBeInTheDocument();
+      expect(container.querySelector('.search-suggestions')).toBeNull();
+    });
+
+    it('encodes generated questions in the suggestion link', async () => {
+      const fetch = controllableFetch();
+      renderPopup({ suggestions: [], maxToShow: 0 });
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['What is CO2 & CH4?'] });
+        await flushPromises();
+      });
+
+      const link = screen.getByText('What is CO2 & CH4?');
+      expect(link.getAttribute('href')).toBe(
+        '/search?q=What%20is%20CO2%20%26%20CH4%3F',
+      );
+    });
+
+    it('aborts the request and clears timers on unmount without updating state afterwards', async () => {
+      vi.useFakeTimers();
+      const fetch = controllableFetch({ rejectOnAbort: true });
+      const { unmount } = renderPopup({
+        suggestions: ['Unmount Fallback'],
+        maxToShow: 1,
+      });
+      const signal = fetch.signal();
+
+      unmount();
+      expect(signal.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await act(async () => {
+        await flushPromises();
+      });
+      expect(vi.getTimerCount()).toBe(0);
+
+      act(() => {
+        vi.advanceTimersByTime(GENERATED_QUESTIONS_TIMEOUT_MS);
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('aborts the request and clears timers on unmount when the fetch does not reject on abort', async () => {
+      vi.useFakeTimers();
+      const fetch = controllableFetch();
+      const { unmount, container } = renderPopup({
+        suggestions: [],
+        maxToShow: 2,
+      });
+      const signal = fetch.signal();
+
+      unmount();
+      expect(signal.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(container.querySelector('.search-suggestions')).toBeNull();
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['After Unmount Q'] });
+        await flushPromises();
+      });
+
+      expect(vi.getTimerCount()).toBe(0);
+      expect(container.querySelector('.search-suggestions')).toBeNull();
+      expect(screen.queryByText('After Unmount Q')).not.toBeInTheDocument();
+    });
+
+    it('does not send a new request on re-render with new array or object identities and keeps what is shown', async () => {
+      const fetch = controllableFetch();
+      const entry = {
+        suggestions: ['suggestion 1', 'suggestion 2', 'suggestion 3'],
+        maxToShow: 3,
+        topics: ['Water'],
+      };
+      const { rerender, container } = render(
+        popupTree([searchInputEntry(entry)]),
       );
 
-      expect(
-        await screen.findByText('Static Fallback Question'),
-      ).toBeInTheDocument();
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetch.body().wait).toBe(false);
+
+      // New array and object identities while loading must not resend
+      rerender(
+        popupTree([
+          searchInputEntry({
+            suggestions: ['suggestion 1', 'suggestion 2', 'suggestion 3'],
+            maxToShow: 3,
+            topics: ['Water'],
+          }),
+        ]),
+      );
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+      expect(skeletonRows(container)).toHaveLength(3);
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Generated Q1'] });
+        await flushPromises();
+      });
+      expect(screen.getByText('Generated Q1')).toBeInTheDocument();
+
+      // New identities and other settings after the answer change neither the
+      // request count nor the shown questions
+      rerender(
+        popupTree([
+          searchInputEntry({
+            suggestions: ['other suggestion'],
+            maxToShow: 1,
+            topics: ['Soil'],
+            suggestionsTitle: 'Updated Title',
+          }),
+        ]),
+      );
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Generated Q1')).toBeInTheDocument();
+      expect(screen.queryByText('other suggestion')).not.toBeInTheDocument();
+    });
+
+    it('keeps the static fallback order on re-render with new arrays of equal content', () => {
+      vi.useFakeTimers();
+      let randomValue = 0;
+      vi.spyOn(crypto, 'getRandomValues').mockImplementation((array) => {
+        array[0] = randomValue;
+        return array;
+      });
+      const fetch = controllableFetch();
+      const { rerender, container } = render(
+        popupTree([
+          searchInputEntry({
+            suggestions: ['Alpha', 'Beta', 'Gamma'],
+            maxToShow: 3,
+            topics: ['Water'],
+          }),
+        ]),
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS);
+      });
+
+      const shownOrder = () =>
+        Array.from(
+          container.querySelectorAll('.search-suggestions .ui.list a'),
+        ).map((link) => link.textContent);
+      const initialOrder = shownOrder();
+      expect(initialOrder).toEqual(['Alpha', 'Beta', 'Gamma']);
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+
+      randomValue = 1;
+      rerender(
+        popupTree([
+          searchInputEntry({
+            suggestions: ['Alpha', 'Beta', 'Gamma'],
+            maxToShow: 3,
+            topics: ['Water'],
+          }),
+        ]),
+      );
+
+      expect(fetch.fetchMock).toHaveBeenCalledTimes(1);
+      expect(shownOrder()).toEqual(initialOrder);
+    });
+
+    it('does not call fetch, shows no loading state and keeps the same markup when the option is off', () => {
+      const storage = installLocalStorageSpy();
+      const fetchMock = vi.fn();
+      global.fetch = fetchMock;
+
+      const { container } = render(popupTree(sampleHeaderSearchBox));
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(storage.seedCalls()).toEqual([]);
+      expect(storage.accesses()).toBe(0);
+      expect(screen.getByText('Suggestions Title')).toBeInTheDocument();
+      expect(screen.getByText('suggestion 1')).toBeInTheDocument();
+      expect(skeletonRows(container)).toHaveLength(0);
+      expect(isListBusy(container)).toBe(false);
+    });
+
+    it('turning generation off while open shows the usual suggestions without loading state, and turning it back on aborts and ignores the stale request', async () => {
+      for (const staleOutcome of ['questions', 'abortError']) {
+        const calls = [];
+        const fetchMock = vi.fn((url, options) => {
+          let resolve;
+          let reject;
+          const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+          });
+          calls.push({ resolve, reject, signal: options?.signal });
+          return promise;
+        });
+        global.fetch = fetchMock;
+
+        const { rerender, container, unmount } = render(
+          popupTree([
+            searchInputEntry({ suggestions: ['Static A'], maxToShow: 1 }),
+          ]),
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(skeletonRows(container)).toHaveLength(1);
+
+        rerender(
+          popupTree([
+            searchInputEntry({
+              enableGeneratedSeedQuestions: false,
+              suggestions: ['Static A'],
+              maxToShow: 1,
+            }),
+          ]),
+        );
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(calls[0].signal.aborted).toBe(true);
+        expect(screen.getByText('Static A')).toBeInTheDocument();
+        expect(skeletonRows(container)).toHaveLength(0);
+        expect(isListBusy(container)).toBe(false);
+
+        rerender(
+          popupTree([
+            searchInputEntry({ suggestions: ['Static A'], maxToShow: 1 }),
+          ]),
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(skeletonRows(container)).toHaveLength(1);
+
+        await act(async () => {
+          if (staleOutcome === 'questions') {
+            calls[0].resolve({
+              ok: true,
+              json: () => Promise.resolve({ questions: ['Stale Q'] }),
+            });
+          } else {
+            const error = new Error('The operation was aborted.');
+            error.name = 'AbortError';
+            calls[0].reject(error);
+          }
+          await flushPromises();
+        });
+
+        expect(skeletonRows(container)).toHaveLength(1);
+        expect(isListBusy(container)).toBe(true);
+        expect(screen.queryByText('Stale Q')).not.toBeInTheDocument();
+
+        await act(async () => {
+          calls[1].resolve({
+            ok: true,
+            json: () => Promise.resolve({ questions: ['Second Q'] }),
+          });
+          await flushPromises();
+        });
+
+        expect(screen.getByText('Second Q')).toBeInTheDocument();
+        expect(skeletonRows(container)).toHaveLength(0);
+        expect(isListBusy(container)).toBe(false);
+
+        unmount();
+      }
+    });
+
+    it('normalizes topics and defaults the count in the POST body', () => {
+      const fetch = controllableFetch();
+      renderPopup({
+        topics: 'Topic A\n\nTopic B\n',
+        maxToShow: undefined,
+      });
+
+      expect(fetch.body()).toEqual({
+        topics: ['Topic A', 'Topic B'],
+        count: 6,
+        wait: false,
+      });
+    });
+
+    it('navigates to a generated question when clicked', async () => {
+      window.searchContext = { resetSearch: vi.fn() };
+      const fetch = controllableFetch();
+      renderPopup({ suggestions: [], maxToShow: 2 });
+
+      await act(async () => {
+        fetch.resolveWith({ questions: ['Generated Q'] });
+        await flushPromises();
+      });
+
+      fireEvent.click(screen.getByText('Generated Q'));
+      expect(history.location.pathname).toBe('/search');
+      expect(history.location.search).toBe('?q=Generated%20Q');
+      expect(mockOnClose).toHaveBeenCalled();
     });
   });
 });
