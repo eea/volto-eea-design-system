@@ -4,13 +4,14 @@
 
 import { useState, useEffect, useLayoutEffect } from 'react';
 
-// Runs before paint on the client, so cached questions never flash a fallback
+// Runs before paint on the client, so static suggestions never flash
 const useIsomorphicLayoutEffect =
   typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
-export const DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES = 10;
-export const HEADER_SEED_QUESTIONS_REQUEST_TIMEOUT_MS = 30000;
-export const HEADER_SEED_QUESTIONS_FAILURE_COOLDOWN_MS = 30000;
+export const STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS = 2000;
+export const GENERATED_QUESTIONS_TIMEOUT_MS = 65000;
+export const DEFAULT_SEED_QUESTIONS_COUNT = 6;
+export const MAX_SUGGESTION_PLACEHOLDERS = 6;
 
 /**
  * Finds the best-matching menu item for the current active path.
@@ -190,281 +191,33 @@ function normalizeQuestions(questions) {
 }
 
 /**
- * Includes expired entries, so callers can show them while regenerating.
- *
- * @param {string} cacheKey
- * @param {number} [cacheMinutes]
- * @returns {{questions: string[], timestamp: number, ageMs: number, isExpired: boolean}|null}
+ * @param {number} staticSuggestionCount
+ * @param {number} [maxToShow]
+ * @returns {number}
  */
-export function readCachedQuestions(
-  cacheKey,
-  cacheMinutes = DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES,
-) {
-  if (typeof window === 'undefined' || !cacheKey) {
-    return null;
+function getPlaceholderCount(staticSuggestionCount, maxToShow) {
+  if (staticSuggestionCount > 0) {
+    return Math.min(staticSuggestionCount, MAX_SUGGESTION_PLACEHOLDERS);
   }
-  try {
-    // The getter itself can throw, hence inside try
-    if (!window.localStorage) return null;
-    const raw = window.localStorage.getItem(cacheKey);
-    if (!raw) return null;
-    const entry = JSON.parse(raw);
-    if (
-      !entry ||
-      !Array.isArray(entry.questions) ||
-      entry.questions.length === 0
-    ) {
-      return null;
-    }
-    const questions = normalizeQuestions(entry.questions);
-    if (questions.length === 0) return null;
-
-    const maxAgeMs =
-      (Number(cacheMinutes) > 0
-        ? Number(cacheMinutes)
-        : DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES) *
-      60 *
-      1000;
-    const timestamp = Number(entry.timestamp) || 0;
-    const ageMs = Math.max(0, Date.now() - timestamp);
-
-    return {
-      questions,
-      timestamp,
-      ageMs,
-      isExpired: ageMs >= maxAgeMs,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function loadCachedQuestions(
-  cacheKey,
-  cacheMinutes = DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES,
-) {
-  const entry = readCachedQuestions(cacheKey, cacheMinutes);
-  return entry && !entry.isExpired ? entry.questions : null;
-}
-
-export function saveCachedQuestions(cacheKey, questions) {
-  if (!cacheKey || !Array.isArray(questions)) {
-    return;
-  }
-  const unique = normalizeQuestions(questions);
-  if (unique.length === 0) return;
-
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    const entry = {
-      timestamp: Date.now(),
-      questions: unique,
-    };
-    window.localStorage.setItem(cacheKey, JSON.stringify(entry));
-  } catch {
-    // Ignore quota or security errors
-  }
+  const requestedCount =
+    Number(maxToShow) > 0
+      ? Math.floor(Number(maxToShow))
+      : DEFAULT_SEED_QUESTIONS_COUNT;
+  return Math.min(requestedCount, MAX_SUGGESTION_PLACEHOLDERS);
 }
 
 /**
- * @param {Object} [searchInput]
- * @returns {string}
- */
-export function getHeaderSeedQuestionsCacheKey(searchInput = {}) {
-  return `eea_header_search_seed_questions_${searchInput?.path || 'default'}`;
-}
-
-/*
- * Generation lives outside React so it survives the popup closing and dedupes
- * concurrent requests for the same cache key. Client-only state.
- */
-
-/** @type {Map<string, Promise<string[]|null>>} */
-const inFlightRequests = new Map();
-/** @type {Map<string, Set<Function>>} */
-const listeners = new Map();
-/** @type {Map<string, number>} */
-const failedAt = new Map();
-/** @type {Set<ReturnType<typeof setTimeout>>} */
-const timers = new Set();
-/** @type {Set<Function>} */
-const storageListeners = new Set();
-let epoch = 0;
-
-/** Test helper: also stops timers and invalidates settling requests. */
-export function resetHeaderSeedQuestionsStore() {
-  timers.forEach((id) => clearTimeout(id));
-  timers.clear();
-  if (typeof window !== 'undefined') {
-    storageListeners.forEach((handler) => {
-      window.removeEventListener('storage', handler);
-    });
-  }
-  storageListeners.clear();
-  inFlightRequests.clear();
-  listeners.clear();
-  failedAt.clear();
-  epoch += 1;
-}
-
-function notify(cacheKey) {
-  const set = listeners.get(cacheKey);
-  if (set) {
-    set.forEach((listener) => listener());
-  }
-}
-
-/**
- * @param {string} cacheKey
- * @param {Function} listener
- * @returns {Function} unsubscribe
- */
-export function subscribeHeaderSeedQuestions(cacheKey, listener) {
-  if (!cacheKey || typeof listener !== 'function') {
-    return () => {};
-  }
-  let set = listeners.get(cacheKey);
-  if (!set) {
-    set = new Set();
-    listeners.set(cacheKey, set);
-  }
-  set.add(listener);
-
-  let onStorage;
-  if (typeof window !== 'undefined' && window.addEventListener) {
-    onStorage = (event) => {
-      if (event.key === cacheKey) listener();
-    };
-    window.addEventListener('storage', onStorage);
-    storageListeners.add(onStorage);
-  }
-
-  return () => {
-    set.delete(listener);
-    if (set.size === 0 && listeners.get(cacheKey) === set) {
-      listeners.delete(cacheKey);
-    }
-    if (onStorage && typeof window !== 'undefined') {
-      window.removeEventListener('storage', onStorage);
-      storageListeners.delete(onStorage);
-    }
-  };
-}
-
-/**
- * Resolves with the questions (fresh from cache, or generated), or `null` on
- * cooldown or failure. An in-flight promise is returned as-is. Never aborted by
- * a caller.
- *
- * @param {Object} searchInput
- * @returns {Promise<string[]|null>}
- */
-export function prefetchHeaderSeedQuestions(searchInput = {}) {
-  if (
-    typeof window === 'undefined' ||
-    !searchInput?.enableGeneratedSeedQuestions
-  ) {
-    return Promise.resolve(null);
-  }
-
-  const cacheKey = getHeaderSeedQuestionsCacheKey(searchInput);
-  const { maxToShow, topics, seedQuestionsCacheMinutes } = searchInput;
-
-  const entry = readCachedQuestions(cacheKey, seedQuestionsCacheMinutes);
-  if (entry && !entry.isExpired) {
-    return Promise.resolve(entry.questions);
-  }
-
-  if (inFlightRequests.has(cacheKey)) {
-    return inFlightRequests.get(cacheKey);
-  }
-
-  const lastFailure = failedAt.get(cacheKey);
-  if (
-    lastFailure &&
-    Date.now() - lastFailure < HEADER_SEED_QUESTIONS_FAILURE_COOLDOWN_MS
-  ) {
-    return Promise.resolve(null);
-  }
-
-  const requestEpoch = epoch;
-  const controller =
-    typeof AbortController !== 'undefined' ? new AbortController() : null;
-  let timeoutId = null;
-  if (controller) {
-    timeoutId = setTimeout(
-      () => controller.abort(),
-      HEADER_SEED_QUESTIONS_REQUEST_TIMEOUT_MS,
-    );
-    timers.add(timeoutId);
-  }
-
-  const request = fetch('/_rq/questions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      topics: normalizeTopics(topics),
-      count: maxToShow || 6,
-    }),
-    ...(controller ? { signal: controller.signal } : {}),
-  })
-    .then((res) => (res.ok ? res.json() : { questions: [] }))
-    .then((data) => {
-      if (requestEpoch !== epoch) return null;
-      const questions = normalizeQuestions(data?.questions);
-      if (questions.length > 0) {
-        failedAt.delete(cacheKey);
-        saveCachedQuestions(cacheKey, questions);
-        return questions;
-      }
-      failedAt.set(cacheKey, Date.now());
-      return null;
-    })
-    .catch(() => {
-      if (requestEpoch !== epoch) return null;
-      failedAt.set(cacheKey, Date.now());
-      return null;
-    })
-    .then((questions) => {
-      if (requestEpoch !== epoch) return questions;
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-        timers.delete(timeoutId);
-      }
-      inFlightRequests.delete(cacheKey);
-      if (questions && questions.length > 0) {
-        notify(cacheKey);
-      }
-      return questions;
-    });
-
-  inFlightRequests.set(cacheKey, request);
-  return request;
-}
-
-/**
- * Shows cached questions (fresh or expired) or static suggestions, and fills
- * the cache in the background. The generated list replaces what is on screen
- * only when there is nothing else to show.
+ * Shows the site config suggestions, picked at random, or generated seed
+ * questions when the option is on. Only the server caches seed questions.
  *
  * @param {Object} searchInput - search-input entry from headerSearchBox
- * @returns {{suggestions: Array}}
+ * @returns {{suggestions: string[], isLoading: boolean, placeholderCount: number, hasStaticSuggestions: boolean}}
  */
 export function useHeaderSearchSuggestions(searchInput = {}) {
-  const {
-    maxToShow,
-    suggestions,
-    enableGeneratedSeedQuestions,
-    topics,
-    seedQuestionsCacheMinutes,
-  } = searchInput || {};
+  const { maxToShow, suggestions, enableGeneratedSeedQuestions, topics } =
+    searchInput || {};
 
-  const cacheKey = getHeaderSeedQuestionsCacheKey(searchInput);
-
-  // Scalar deps: a new array identity must not restart the request or reshuffle
-  const topicsKey = normalizeTopics(topics).join('\n');
+  // Scalar deps: a new array identity must not reshuffle the suggestions
   const suggestionsKey = Array.isArray(suggestions)
     ? suggestions.join('\n')
     : '';
@@ -482,66 +235,105 @@ export function useHeaderSearchSuggestions(searchInput = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [suggestionsKey, maxToShow]);
 
-  const hasStaticFallback = staticSuggestions.length > 0;
+  const hasStaticSuggestions = staticSuggestions.length > 0;
+  const placeholderCount = getPlaceholderCount(
+    staticSuggestions.length,
+    maxToShow,
+  );
 
-  // Reading storage during render would break hydration
   const [generatedQuestions, setGeneratedQuestions] = useState(null);
+  const [isLoading, setIsLoading] = useState(
+    Boolean(enableGeneratedSeedQuestions),
+  );
 
   useIsomorphicLayoutEffect(() => {
     if (!enableGeneratedSeedQuestions) {
       setGeneratedQuestions(null);
+      setIsLoading(false);
       return undefined;
     }
+
+    setIsLoading(true);
 
     let isMounted = true;
+    let isSettled = false;
+    let timeoutId = null;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
 
-    // Expired entries are shown too, while regeneration runs in the background
-    const entry = readCachedQuestions(cacheKey, seedQuestionsCacheMinutes);
-    setGeneratedQuestions(entry ? entry.questions : null);
+    const clearTimer = () => {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
 
-    if (entry && !entry.isExpired) {
-      return undefined;
-    }
-
-    // Generated questions may replace what is on screen only when there is
-    // nothing else to show, and only once, so the list never changes under the
-    // user's cursor afterwards
-    let allowReplace = !hasStaticFallback && !entry;
-    const canReplace = () => allowReplace;
-
-    const unsubscribe = subscribeHeaderSeedQuestions(cacheKey, () => {
-      if (!isMounted || !canReplace()) return;
-      const cached = readCachedQuestions(cacheKey, seedQuestionsCacheMinutes);
-      if (!cached?.questions?.length) return;
-      allowReplace = false;
-      setGeneratedQuestions(cached.questions);
-    });
-
-    prefetchHeaderSeedQuestions(searchInput).then((questions) => {
-      if (isMounted && canReplace() && questions?.length > 0) {
-        allowReplace = false;
+    // Once something is shown, a later answer never changes the list
+    const settle = (questions) => {
+      if (!isMounted || isSettled) return;
+      isSettled = true;
+      clearTimer();
+      if (questions.length > 0) {
         setGeneratedQuestions(questions);
       }
-    });
+      setIsLoading(false);
+    };
+
+    timeoutId = setTimeout(
+      () => {
+        settle([]);
+        if (controller) {
+          controller.abort();
+        }
+      },
+      hasStaticSuggestions
+        ? STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS
+        : GENERATED_QUESTIONS_TIMEOUT_MS,
+    );
+
+    const payload = {
+      topics: normalizeTopics(topics),
+      count: maxToShow || DEFAULT_SEED_QUESTIONS_COUNT,
+    };
+    if (hasStaticSuggestions) {
+      payload.wait = false;
+    }
+
+    fetch('/_rq/questions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      ...(controller ? { signal: controller.signal } : {}),
+    })
+      .then((res) => (res.ok ? res.json() : { questions: [] }))
+      .then((data) => settle(normalizeQuestions(data?.questions)))
+      .catch(() => {
+        settle([]);
+      });
 
     return () => {
       isMounted = false;
-      unsubscribe();
+      clearTimer();
+      if (controller) {
+        controller.abort();
+      }
     };
+    // One request per popup open: re-renders, even with new array or object
+    // identities, do not send another one.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    enableGeneratedSeedQuestions,
-    cacheKey,
-    seedQuestionsCacheMinutes,
-    maxToShow,
-    topicsKey,
-    hasStaticFallback,
-  ]);
+  }, [enableGeneratedSeedQuestions]);
 
   const visibleSuggestions =
     enableGeneratedSeedQuestions && generatedQuestions?.length > 0
       ? generatedQuestions
       : staticSuggestions;
 
-  return { suggestions: visibleSuggestions };
+  return {
+    suggestions: visibleSuggestions,
+    isLoading,
+    placeholderCount,
+    hasStaticSuggestions,
+  };
 }
