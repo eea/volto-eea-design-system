@@ -9,9 +9,10 @@ import {
   numbersToMenuItemColumns,
   getRandomItems,
   normalizeTopics,
-  loadCachedQuestions,
-  saveCachedQuestions,
-  DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES,
+  STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS,
+  GENERATED_QUESTIONS_TIMEOUT_MS,
+  DEFAULT_SEED_QUESTIONS_COUNT,
+  MAX_SUGGESTION_PLACEHOLDERS,
 } from './utils';
 
 describe('Header utils', () => {
@@ -342,6 +343,19 @@ describe('Header utils', () => {
       const result = getRandomItems(items, 3);
       expect(result).toHaveLength(3);
     });
+
+    test('returns every item when max is not a positive number', () => {
+      const items = ['a', 'b', 'c'];
+      expect(getRandomItems(items)).toHaveLength(3);
+      expect(getRandomItems(items, 0)).toHaveLength(3);
+      expect(getRandomItems(items, undefined)).toHaveLength(3);
+    });
+
+    test('does not mutate the input array', () => {
+      const items = ['a', 'b', 'c'];
+      getRandomItems(items, 2);
+      expect(items).toEqual(['a', 'b', 'c']);
+    });
   });
 
   describe('normalizeTopics', () => {
@@ -371,49 +385,12 @@ describe('Header utils', () => {
     });
   });
 
-  describe('loadCachedQuestions and saveCachedQuestions', () => {
-    let mockStorage = {};
-
-    beforeEach(() => {
-      mockStorage = {};
-      Object.defineProperty(window, 'localStorage', {
-        value: {
-          getItem: jest.fn((key) => mockStorage[key] || null),
-          setItem: jest.fn((key, val) => {
-            mockStorage[key] = val;
-          }),
-          removeItem: jest.fn((key) => {
-            delete mockStorage[key];
-          }),
-        },
-        writable: true,
-      });
-    });
-
-    test('saves and loads questions within default cache minutes', () => {
-      expect(DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES).toBe(10);
-      const questions = ['Q1?', 'Q2?'];
-      saveCachedQuestions('header-cache-key', questions);
-
-      const loaded = loadCachedQuestions('header-cache-key');
-      expect(loaded).toEqual(questions);
-    });
-
-    test('returns null when cached questions expired based on cacheMinutes', () => {
-      mockStorage['expired-header-key'] = JSON.stringify({
-        timestamp: Date.now() - 11 * 60 * 1000,
-        questions: ['Old Q'],
-      });
-
-      expect(loadCachedQuestions('expired-header-key')).toBeNull();
-    });
-
-    test('returns null when cache entry is invalid JSON or empty array', () => {
-      mockStorage['corrupt-key'] = 'not-json';
-      expect(loadCachedQuestions('corrupt-key')).toBeNull();
-
-      mockStorage['empty-questions'] = JSON.stringify({ questions: [] });
-      expect(loadCachedQuestions('empty-questions')).toBeNull();
+  describe('seed questions timeouts', () => {
+    test('uses 2 s fallback, 65 s give-up and caps placeholders at 6', () => {
+      expect(STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS).toBe(2000);
+      expect(GENERATED_QUESTIONS_TIMEOUT_MS).toBe(65000);
+      expect(DEFAULT_SEED_QUESTIONS_COUNT).toBe(6);
+      expect(MAX_SUGGESTION_PLACEHOLDERS).toBe(6);
     });
   });
 });

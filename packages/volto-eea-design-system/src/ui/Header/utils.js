@@ -2,9 +2,16 @@
  * Utility functions for Header component
  */
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect } from 'react';
 
-export const DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES = 10;
+// Runs before paint on the client, so static suggestions never flash
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
+export const STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS = 2000;
+export const GENERATED_QUESTIONS_TIMEOUT_MS = 65000;
+export const DEFAULT_SEED_QUESTIONS_COUNT = 6;
+export const MAX_SUGGESTION_PLACEHOLDERS = 6;
 
 /**
  * Finds the best-matching menu item for the current active path.
@@ -118,7 +125,11 @@ export const getSearchInput = (config, location) => {
 };
 
 function getSecureRandomIndex(length) {
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+  if (length <= 0) return 0;
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.getRandomValues === 'function'
+  ) {
     const array = new Uint32Array(1);
     crypto.getRandomValues(array);
     return array[0] % length;
@@ -126,12 +137,20 @@ function getSecureRandomIndex(length) {
   return 0;
 }
 
+/**
+ * @param {Array} arr
+ * @param {number} [max] - every item is returned when not a positive number
+ * @returns {Array}
+ */
 export function getRandomItems(arr, max) {
   if (!arr || !Array.isArray(arr) || arr.length === 0) {
     return [];
   }
+  const limit =
+    typeof max === 'number' && Number.isFinite(max) && max > 0
+      ? Math.min(arr.length, max)
+      : arr.length;
   const copy = arr.slice();
-  const limit = Math.min(arr.length, max);
   const result = [];
   for (let i = 0; i < limit; i += 1) {
     const randIdx = getSecureRandomIndex(copy.length);
@@ -158,125 +177,127 @@ export function normalizeTopics(topics) {
   return [];
 }
 
-export function loadCachedQuestions(
-  cacheKey,
-  cacheMinutes = DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES,
-) {
-  if (typeof window === 'undefined' || !window.localStorage || !cacheKey) {
-    return null;
-  }
-  try {
-    const raw = window.localStorage.getItem(cacheKey);
-    if (!raw) return null;
-    const entry = JSON.parse(raw);
-    if (
-      !entry ||
-      !Array.isArray(entry.questions) ||
-      entry.questions.length === 0
-    ) {
-      return null;
-    }
-    const maxAgeMs =
-      (Number(cacheMinutes) > 0
-        ? Number(cacheMinutes)
-        : DEFAULT_HEADER_SEED_QUESTIONS_CACHE_MINUTES) *
-      60 *
-      1000;
-    const ageMs = Date.now() - (entry.timestamp || 0);
-    if (ageMs >= maxAgeMs) {
-      return null;
-    }
-    return entry.questions;
-  } catch {
-    return null;
-  }
-}
-
-export function saveCachedQuestions(cacheKey, questions) {
-  if (
-    typeof window === 'undefined' ||
-    !window.localStorage ||
-    !cacheKey ||
-    !Array.isArray(questions)
-  ) {
-    return;
-  }
-  try {
-    const entry = {
-      timestamp: Date.now(),
-      questions,
-    };
-    window.localStorage.setItem(cacheKey, JSON.stringify(entry));
-  } catch {
-    // Ignore quota or security errors
-  }
+/**
+ * @param {Array} questions
+ * @returns {string[]}
+ */
+function normalizeQuestions(questions) {
+  if (!Array.isArray(questions)) return [];
+  return [
+    ...new Set(
+      questions.filter((q) => typeof q === 'string' && Boolean(q.trim())),
+    ),
+  ];
 }
 
 /**
- * Custom hook to resolve header search suggestions.
- * Supports opt-in dynamic seed questions via POST /_rq/questions with 0ms localStorage caching,
- * falling back to static suggestions.
+ * @param {number} staticSuggestionCount
+ * @param {number} [maxToShow]
+ * @returns {number}
+ */
+function getPlaceholderCount(staticSuggestionCount, maxToShow) {
+  if (staticSuggestionCount > 0) {
+    return Math.min(staticSuggestionCount, MAX_SUGGESTION_PLACEHOLDERS);
+  }
+  const requestedCount =
+    Number(maxToShow) > 0
+      ? Math.floor(Number(maxToShow))
+      : DEFAULT_SEED_QUESTIONS_COUNT;
+  return Math.min(requestedCount, MAX_SUGGESTION_PLACEHOLDERS);
+}
+
+/**
+ * Shows the site config suggestions, picked at random, or generated seed
+ * questions when the option is on. Only the server caches seed questions.
  *
  * @param {Object} searchInput - search-input entry from headerSearchBox
- * @returns {Array} visible suggestions
+ * @returns {{suggestions: string[], isLoading: boolean, placeholderCount: number, hasStaticSuggestions: boolean}}
  */
 export function useHeaderSearchSuggestions(searchInput = {}) {
-  const {
-    path = '',
+  const { maxToShow, suggestions, enableGeneratedSeedQuestions, topics } =
+    searchInput || {};
+
+  // Scalar deps: a new array identity must not reshuffle the suggestions
+  const suggestionsKey = Array.isArray(suggestions)
+    ? suggestions.join('\n')
+    : '';
+
+  // Deterministic first render, randomised right after mount
+  const [staticSuggestions, setStaticSuggestions] = useState(() => {
+    const list = Array.isArray(suggestions) ? suggestions : [];
+    const limit =
+      typeof maxToShow === 'number' && maxToShow > 0 ? maxToShow : list.length;
+    return list.slice(0, limit);
+  });
+
+  useIsomorphicLayoutEffect(() => {
+    setStaticSuggestions(getRandomItems(suggestions, maxToShow));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [suggestionsKey, maxToShow]);
+
+  const hasStaticSuggestions = staticSuggestions.length > 0;
+  const placeholderCount = getPlaceholderCount(
+    staticSuggestions.length,
     maxToShow,
-    suggestions,
-    enableGeneratedSeedQuestions,
-    topics,
-    seedQuestionsCacheMinutes,
-  } = searchInput;
+  );
 
-  const cacheKey = `eea_header_search_seed_questions_${path || 'default'}`;
+  const [generatedQuestions, setGeneratedQuestions] = useState(null);
+  const [isLoading, setIsLoading] = useState(
+    Boolean(enableGeneratedSeedQuestions),
+  );
 
-  const cached = useMemo(() => {
-    if (!enableGeneratedSeedQuestions) return null;
-    return loadCachedQuestions(cacheKey, seedQuestionsCacheMinutes);
-  }, [enableGeneratedSeedQuestions, cacheKey, seedQuestionsCacheMinutes]);
-
-  const [visibleSuggestions, setVisibleSuggestions] = useState(() => {
-    if (cached && cached.length > 0) {
-      return cached;
-    }
-    return getRandomItems(suggestions, maxToShow);
-  });
-
-  const [isLoading, setIsLoading] = useState(() => {
-    if (!enableGeneratedSeedQuestions) return false;
-    return !(cached && cached.length > 0);
-  });
-
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!enableGeneratedSeedQuestions) {
-      setVisibleSuggestions(getRandomItems(suggestions, maxToShow));
+      setGeneratedQuestions(null);
       setIsLoading(false);
-      return;
-    }
-
-    const currentCached = loadCachedQuestions(
-      cacheKey,
-      seedQuestionsCacheMinutes,
-    );
-    if (currentCached && currentCached.length > 0) {
-      setVisibleSuggestions(currentCached);
-      setIsLoading(false);
-      return;
+      return undefined;
     }
 
     setIsLoading(true);
-    let isMounted = true;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
 
-    const normalizedTopics = normalizeTopics(topics);
+    let isMounted = true;
+    let isSettled = false;
+    let timeoutId = null;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+
+    const clearTimer = () => {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+
+    // Once something is shown, a later answer never changes the list
+    const settle = (questions) => {
+      if (!isMounted || isSettled) return;
+      isSettled = true;
+      clearTimer();
+      if (questions.length > 0) {
+        setGeneratedQuestions(questions);
+      }
+      setIsLoading(false);
+    };
+
+    timeoutId = setTimeout(
+      () => {
+        settle([]);
+        if (controller) {
+          controller.abort();
+        }
+      },
+      hasStaticSuggestions
+        ? STATIC_SUGGESTIONS_FALLBACK_TIMEOUT_MS
+        : GENERATED_QUESTIONS_TIMEOUT_MS,
+    );
 
     const payload = {
-      topics: normalizedTopics,
-      count: maxToShow || 6,
+      topics: normalizeTopics(topics),
+      count: maxToShow || DEFAULT_SEED_QUESTIONS_COUNT,
     };
+    if (hasStaticSuggestions) {
+      payload.wait = false;
+    }
 
     fetch('/_rq/questions', {
       method: 'POST',
@@ -284,42 +305,35 @@ export function useHeaderSearchSuggestions(searchInput = {}) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
-      signal: controller.signal,
+      ...(controller ? { signal: controller.signal } : {}),
     })
       .then((res) => (res.ok ? res.json() : { questions: [] }))
-      .then((data) => {
-        clearTimeout(timeoutId);
-        if (isMounted) {
-          if (Array.isArray(data?.questions) && data.questions.length > 0) {
-            saveCachedQuestions(cacheKey, data.questions);
-            setVisibleSuggestions(data.questions);
-          } else {
-            setVisibleSuggestions(getRandomItems(suggestions, maxToShow));
-          }
-          setIsLoading(false);
-        }
-      })
+      .then((data) => settle(normalizeQuestions(data?.questions)))
       .catch(() => {
-        clearTimeout(timeoutId);
-        if (isMounted) {
-          setVisibleSuggestions(getRandomItems(suggestions, maxToShow));
-          setIsLoading(false);
-        }
+        settle([]);
       });
 
     return () => {
       isMounted = false;
-      clearTimeout(timeoutId);
-      controller.abort();
+      clearTimer();
+      if (controller) {
+        controller.abort();
+      }
     };
-  }, [
-    enableGeneratedSeedQuestions,
-    cacheKey,
-    seedQuestionsCacheMinutes,
-    maxToShow,
-    suggestions,
-    topics,
-  ]);
+    // One request per popup open: re-renders, even with new array or object
+    // identities, do not send another one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enableGeneratedSeedQuestions]);
 
-  return { suggestions: visibleSuggestions, isLoading };
+  const visibleSuggestions =
+    enableGeneratedSeedQuestions && generatedQuestions?.length > 0
+      ? generatedQuestions
+      : staticSuggestions;
+
+  return {
+    suggestions: visibleSuggestions,
+    isLoading,
+    placeholderCount,
+    hasStaticSuggestions,
+  };
 }
